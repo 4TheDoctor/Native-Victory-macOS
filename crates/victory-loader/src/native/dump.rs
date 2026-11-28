@@ -470,7 +470,10 @@ pub fn write_trap(c: &Context, r: &super::seh::context::ExceptionRecord) -> bool
     if unsafe { mprotect(*page as *mut _, 0x1000, 3) } != 0 {
         // The write would fault again on resume, and again for ever: fail
         // the run here, where the log says why, rather than spin silently.
-        tracing::error!("write trap: mprotect of page {page:#x} back to writable failed; giving up");
+        tracing::error!(
+            "write trap: mprotect of page {page:#x} back to writable failed ({}); giving up",
+            std::io::Error::last_os_error()
+        );
         return false;
     }
     true
@@ -538,7 +541,9 @@ pub fn start_write_trap() {
             armed.push(*page);
         } else {
             tracing::warn!(
-                "write trap: page {page:#x} could not be made read-only; its writes are not trapped"
+                "write trap: page {page:#x} could not be made read-only ({}); its writes are not \
+                 trapped",
+                std::io::Error::last_os_error()
             );
         }
     }
