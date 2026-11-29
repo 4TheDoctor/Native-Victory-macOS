@@ -820,13 +820,25 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
     });
 }
 
+/// Threads of the scanner's own rayon pool. Its rounds, and the reads and hashes nested in them,
+/// run there and not on the global pool, where they kept the submissions' reads waiting.
+/// Guess: 2 keeps a round parallel without taking a large share of the cores.
+const SCAN_THREADS: usize = 2;
+
 fn start_scanner() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("victory texture scan".into()).spawn(|| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(SCAN_THREADS)
+                .thread_name(|i| format!("victory texture scan {i}"))
+                .build();
             let mut buf = vec![0u8; 1 << 20];
             loop {
-                scan_round(&WATCH, &mut buf);
+                match &pool {
+                    Ok(pool) => pool.install(|| scan_round(&WATCH, &mut buf)),
+                    Err(_) => scan_round(&WATCH, &mut buf),
+                }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
