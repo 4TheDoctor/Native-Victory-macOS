@@ -127,6 +127,10 @@ pub(crate) struct Lowered {
     /// where each and the values it stores are written.
     #[cfg(test)]
     pub output_stores: Vec<super::bitcode::WrittenCall>,
+    /// The written `dx.op.unary.f32` calls: their DXIL opcodes, and whether
+    /// the operand was denormal-flushed first. For structural tests.
+    #[cfg(test)]
+    pub unary_f32: Vec<(u32, bool)>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -2053,6 +2057,8 @@ impl<'a> Lower<'a> {
                 self.s.m.written_call_places("dx.op.storePrimitiveOutput."),
             ]
             .concat(),
+            #[cfg(test)]
+            unary_f32: self.s.m.written_unary_f32_flushes(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -9390,7 +9396,20 @@ impl<'a> Lower<'a> {
                 };
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
-                    22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    // The console reads f32 denormals as zeros of their sign.
+                    // DXIL floor/ceil/fract need not do that (vkd3d on NVIDIA
+                    // keeps them: no FP32 denorm flush capability), so flush
+                    // on the bits first, as for max/min and the floor
+                    // conversions. trunc and rndne already round subnormals
+                    // to signed zero.
+                    22 => {
+                        let flushed = self.ftz(a);
+                        self.fract(flushed, 1.0, f32::from_bits(0x3F7F_FFFF))
+                    }
+                    27 | 28 => {
+                        let flushed = self.ftz(a);
+                        self.unary(op, flushed)
+                    }
                     _ => self.unary(op, a),
                 };
                 float(self, r)
@@ -17802,6 +17821,63 @@ mod tests {
             "deep SGPR phi chain took {:?}",
             started.elapsed()
         );
+    }
+
+    /// Lowers a VOP1/VOP3 body over `v1..v4` from root constants into the
+    /// buffer at user data 4, returning the whole lowering.
+    fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xFA00_0000,
+        ];
+        // v_mov_b32 v1..v4, s0..s3
+        words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[
+            0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0x8002_0000,
+            S_ENDPGM,
+        ]);
+        let constants = RootParam {
+            sgprs: 4,
+            ..root(RootType::Constants, 0, 0)
+        };
+        let buffer = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        lower_with(&words, vec![constants, root(RootType::Table, 4, 1)], vec![buffer])
+    }
+
+    /// The f32 rounding ops that read a denormal operand as a zero of its
+    /// sign (`v_fract_f32`, `v_floor_f32`, `v_ceil_f32`) flush it on the bits
+    /// before the DXIL unary op; `v_trunc_f32` and `v_rndne_f32` already
+    /// round subnormals to signed zero, so they take the operand as is.
+    #[test]
+    fn fract_floor_and_ceil_flush_denormal_operands() {
+        // VOP1 `v_<op>_f32 v0, v1`, its DXIL unary opcode, and whether the
+        // operand is flushed first.
+        for (op, unary, flushed) in [
+            (0x20u32, 22, true), // v_fract_f32
+            (0x24, 27, true),    // v_floor_f32
+            (0x22, 28, true),    // v_ceil_f32
+            (0x23, 26, false),   // v_rndne_f32
+            (0x21, 29, false),   // v_trunc_f32
+        ] {
+            let l = lower_valu(&[0x7E00_0000 | op << 9 | 0x101]).unwrap();
+            assert_eq!(
+                l.unary_f32,
+                [(unary, flushed)],
+                "VOP1 {op:#04x} lowers to DXIL unary {unary}"
+            );
+        }
     }
 }
 
