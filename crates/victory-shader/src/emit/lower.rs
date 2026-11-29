@@ -12501,7 +12501,10 @@ impl<'a> Lower<'a> {
         if op == 72 {
             // Width, height, depth or layers, levels (per dmask) of the level
             // in the first address: DXIL's dimensions; a channel DXIL leaves
-            // out reads 1 (UAVs: one level).
+            // out reads 0 on a non-cube view (a cube's depth stays 1), and
+            // one on a UAV, whose single level is its own (from coolfox-dg
+            // 0e525f12f, Dathinel, porting the RDNA2 dimension correction by
+            // EatCodeSleep2 and Moon0755).
             //
             // A writable image's query takes the program's level too, not the
             // undefined one DXC writes for a UAV: Metal answers that with 0,
@@ -12520,6 +12523,9 @@ impl<'a> Lower<'a> {
                 .s
                 .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
             let one = self.s.m.i32(1);
+            // Keep the existing cube depth fallback: a cube reports 1 for the
+            // extent a non-cube view does not have.
+            let missing_extent = self.s.m.i32(u32::from(kind == 5));
             let present = match kind {
                 1 => [true, false, false, true],
                 2 | 5 | 6 => [true, true, false, true],
@@ -12529,8 +12535,10 @@ impl<'a> Lower<'a> {
                 return Err("an image result");
             };
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if ch == 3 && uav || !present[ch as usize] {
+                let x = if ch == 3 && uav {
                     one
+                } else if !present[ch as usize] {
+                    missing_extent
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
