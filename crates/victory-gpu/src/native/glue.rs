@@ -115,7 +115,7 @@ fn mirrors_line() -> String {
     let m = super::host::MIRROR_MADE.each_ref().map(|m| m.swap(0, Ordering::Relaxed));
     let ms = |i: usize| m[i] / 1000;
     format!(
-        "mirrors: {}, {} of them copies; host objects made: {} views {} ms, {} samplers {} ms; buffer views: {} resolved {} ms, {} wrapped {} ms, {} signatures {} ms over {} MiB; image views: {} twin looks {} ms, {} mirrored again for a new twin {} ms; wraps made: {} footprints {} ms, {} wraps {} ms, {} lets go {} ms over {} heap entries",
+        "mirrors: {}, {} of them copies; host objects made: {} views {} ms, {} samplers {} ms; buffer views: {} resolved {} ms, {} wrapped {} ms, {} signatures {} ms over {} MiB; image views: {} twin looks {} ms, {} mirrored again for a new twin {} ms; wraps made: {} footprints {} ms, {} wraps {} ms, {} lets go {} ms asking about {} kept wraps",
         if kinds.is_empty() { "none".to_string() } else { kinds.join(", ") },
         MIRROR_COPIES.swap(0, Ordering::Relaxed),
         m[0],
