@@ -2129,8 +2129,18 @@ followed (0 to 43 a run in seven without), but a windowed run of the same build 
 advance through its heap and the entries behind them stay followed, 572,863 views after 300 s, and
 a look walks the pool table once for each distinct range: 4.7 ms a look on average over 1,000
 looks (1.6 % of the run; frames in 300 s 2,331 and 2,441, against 2,304 to 2,368 before).
-shortcut: every followed view's range is walked at each look; keep the title ranges the pool table
-changed since the last look and walk only the views over those if the looks get slow.
+Later the looks did get slow: in 240 s world runs on an M3 Max (Series X) the views followed grew
+to 500,000-650,000 by the end, and a look took 34-84 ms, 75 ms for one alone, with the title lock held, about 0.7 looks a
+second. They lay over only about 30,000 distinct pairs of range and signature (about 20 views a
+pair). Walking those ranges was 8-21 ms of a look; going through every view was the rest.
+`TitleViews` now keeps each heap's entries by the pages they follow (`FollowedPages`: their range
+and the signature they were written over), so a look asks once about each pair and goes through
+the entries of the pairs whose signature changed alone (`moved_views`): 12 ms a look on average
+(7 ms of it walking the ranges), 32 ms for the longest, over 560,000 views (`VICTORY_TRACE_TITLE_LOCK`
+with the look's parts, on another branch). What is mirrored again is unchanged. Test:
+`native::host::tests::followed_pages_are_asked_about_once_a_range_and_give_the_entries_that_moved`.
+shortcut: every followed range is still walked at each look; keep the title ranges the pool table
+changed since the last look and walk only those if the looks get slow again.
 Test: `tests::a_view_one_pool_run_holds_follows_title_pages_remapped_under_it` (a read through a
 view whose page the title mapped from another pool page, then a store: it went to the old pool page
 before).

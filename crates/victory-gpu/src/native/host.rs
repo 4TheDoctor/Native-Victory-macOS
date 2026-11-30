@@ -73,6 +73,24 @@ fn wrap_to_let_go<Buf>(
         .map(|(&range, _)| range)
 }
 
+/// The views of `views` whose pages changed since they were written: those whose range's
+/// signature now (`sign`, asked once a distinct range and signature, however many entries follow
+/// them) is not the one they were written over, as (entry, view, signature now). An empty view
+/// (no range) has none now.
+fn moved_views(
+    views: &super::list::TitleViews,
+    mut sign: impl FnMut((u64, u64)) -> Option<u64>,
+) -> Vec<(usize, super::list::TitleView, Option<u64>)> {
+    let mut moved = Vec::new();
+    for (&(range, was), entries) in views.by_pages() {
+        let now = range.and_then(&mut sign);
+        if now != was {
+            moved.extend(entries.iter().filter_map(|&index| Some((index, *views.get(&index)?, now))));
+        }
+    }
+    moved
+}
+
 /// Buffers over ranges of the title's own addresses, by `(start, end)`: the signature of the
 /// mappings they were made over, the pool-table generation last verified against, when they were
 /// last used, and the buffer.
@@ -658,7 +676,12 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// The signature of the title's mappings under a wrap of `[addr, addr + len)`; `None` where
     /// part of it is not mapped.
     fn alias_signature(&self, addr: u64, len: u64) -> Option<u64> {
-        let (base, end) = Self::alias_range(addr, len)?;
+        self.range_signature(Self::alias_range(addr, len)?)
+    }
+
+    /// The signature of the title's mappings under the pages `(start, end)` (an
+    /// [`Self::alias_range`]); `None` where part of them is not mapped.
+    fn range_signature(&self, (base, end): (u64, u64)) -> Option<u64> {
         #[cfg(test)]
         SIGNATURES.with(|n| n.set(n.get() + 1));
         self.memory.signature(base, end - base)
@@ -680,9 +703,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
     /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
     /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
-    // shortcut: every followed view's range is walked at each look (4.7 ms a look with up to
-    // 570,000 views in a 300 s world run); walk only the views over the ranges the pool table
-    // changed since the last look if the looks get slow.
+    // shortcut: every followed range is walked at each look (~30,000 ranges, about 7 ms a look in
+    // a 240 s world run, the pool table locked for each); walk only the ranges the pool table
+    // changed since the last look if the looks get slow again.
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
         if self.followed.replace(generation) == generation {
@@ -699,23 +722,15 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 .collect();
             tracing::info!(looks, generation, ?large, "following the title's pages under heap buffer views");
         }
-        // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
-        // range's walk is made once a look (about 3 ms a look before, the pool table locked).
+        // The title copies one view into many entries (54 of the 174 MiB one in a world run), and
+        // many views lie in the same pages (~560,000 over ~30,000 ranges): each range is walked
+        // once a look, and only the entries of the ranges that changed are gone through.
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
         for heap in heaps {
-            let moved: Vec<_> = heap
-                .title_views
-                .borrow()
-                .iter()
-                .filter_map(|(&index, &(addr, len, was))| {
-                    let now = match Self::alias_range(addr, len) {
-                        Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
-                        None => None,
-                    };
-                    (now != was).then_some((index, addr, len, was, now))
-                })
-                .collect();
-            for (index, addr, len, was, now) in moved {
+            let moved = moved_views(&heap.title_views.borrow(), |range| {
+                *walked.entry(range).or_insert_with(|| self.range_signature(range))
+            });
+            for (index, (addr, len, was), now) in moved {
                 let handle = heap.start + index as u64 * Self::step(heap.kind);
                 let result = self.mirror(handle);
                 if let Ok(false) = result {
@@ -3568,6 +3583,50 @@ mod tests {
         assert_eq!(asked, 3, "one question a small wrap");
         let large = |(start, end): (u64, u64)| end - start >= LARGE;
         assert_eq!(wrap_to_let_go(&aliases, large, |range, sig| views.shows(range, sig)), None, "the only large one is shown");
+    }
+
+    /// Following the title's pages asks about each distinct range and signature once, however
+    /// many entries follow them, and gives the entries whose pages changed, as going through every
+    /// entry does.
+    #[test]
+    fn followed_pages_are_asked_about_once_a_range_and_give_the_entries_that_moved() {
+        use super::super::list::{TitleViews, wrap_range};
+        let mut views = TitleViews::default();
+        // 20,000 entries over 10 ranges (views at several places in the same 16 KiB page), one
+        // signature a range.
+        let base = |r: u64| 0x1000_0000 + r * 0x10_0000;
+        for i in 0..20_000usize {
+            let r = (i % 10) as u64;
+            views.insert(i, (base(r) + (i as u64 % 7) * 64, 256, Some(r)));
+        }
+        // 100 entries of range 5 written over other mappings, and an empty view.
+        for i in 20_000..20_100usize {
+            views.insert(i, (base(5), 256, Some(55)));
+        }
+        views.insert(20_100, (0x5000_0000, 0, Some(1)));
+        // Now range 3 shows other mappings and range 7 is not mapped.
+        let now = |(start, _): (u64, u64)| match (start - base(0)) / 0x10_0000 {
+            3 => Some(33),
+            7 => None,
+            r => Some(r),
+        };
+        let mut asked = 0;
+        let mut moved = moved_views(&views, |range| {
+            asked += 1;
+            now(range)
+        });
+        moved.sort_unstable_by_key(|m| m.0);
+        let mut by_walk: Vec<_> = views
+            .iter()
+            .filter_map(|(&i, &v)| {
+                let n = wrap_range(v.0, v.1).and_then(now);
+                (n != v.2).then_some((i, v, n))
+            })
+            .collect();
+        by_walk.sort_unstable_by_key(|m| m.0);
+        assert_eq!(moved, by_walk);
+        assert_eq!(moved.len(), 2_000 + 2_000 + 100 + 1);
+        assert_eq!(asked, 11, "once a range and signature (range 5 twice), not once an entry");
     }
 
     #[test]

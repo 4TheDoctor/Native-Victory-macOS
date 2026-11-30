@@ -170,47 +170,48 @@ pub(super) fn wrap_range(addr: u64, len: u64) -> Option<(u64, u64)> {
     Some((addr & !(PAGE - 1), end))
 }
 
-/// A heap's [`TitleView`]s by entry, and how many of them show each wrap of the title's pages
-/// (by its [`wrap_range`] and signature), so asking whether any entry shows a wrap is one lookup.
-/// Letting a kept wrap go asked that by going through every entry of every heap (about 850,000
-/// in a world, 36 ms a time, under the title lock).
+/// What `NativeHost::follow_title_pages` follows a [`TitleView`] under: the
+/// [`wrap_range`] of its pages (none for an empty view) and the signature of the mappings there
+/// when it was written.
+pub type FollowedPages = (Option<(u64, u64)>, Option<u64>);
+
+/// A heap's [`TitleView`]s by entry, and its entries by the pages they follow
+/// ([`FollowedPages`]): so asking whether any entry shows a wrap is one lookup, and following the
+/// title's pages walks each range once and goes through the entries of the ranges that changed
+/// alone. Both went through every entry of every heap (about 850,000 in a world, 36 ms a time,
+/// under the title lock): letting a kept wrap go, and each look at the pages (~655,000 views
+/// over ~31,500 ranges, 34-84 ms a look).
 #[derive(Default)]
 pub struct TitleViews {
     by_entry: std::collections::HashMap<usize, TitleView>,
-    shown: std::collections::HashMap<(u64, u64, u64), u32>,
+    by_pages: std::collections::HashMap<FollowedPages, std::collections::HashSet<usize>>,
 }
 
 impl TitleViews {
-    /// What a view counts under in `shown`: none for a null view (no signature) or no range.
-    fn key(&(addr, len, sig): &TitleView) -> Option<(u64, u64, u64)> {
-        let (start, end) = wrap_range(addr, len)?;
-        Some((start, end, sig?))
+    fn pages(&(addr, len, sig): &TitleView) -> FollowedPages {
+        (wrap_range(addr, len), sig)
     }
 
     pub fn insert(&mut self, index: usize, view: TitleView) -> Option<TitleView> {
         let old = self.by_entry.insert(index, view);
         if let Some(old) = &old {
-            self.forget(old);
+            self.forget(index, old);
         }
-        if let Some(key) = Self::key(&view) {
-            *self.shown.entry(key).or_default() += 1;
-        }
+        self.by_pages.entry(Self::pages(&view)).or_default().insert(index);
         old
     }
 
     pub fn remove(&mut self, index: &usize) -> Option<TitleView> {
         let old = self.by_entry.remove(index)?;
-        self.forget(&old);
+        self.forget(*index, &old);
         Some(old)
     }
 
-    fn forget(&mut self, view: &TitleView) {
-        if let Some(key) = Self::key(view)
-            && let std::collections::hash_map::Entry::Occupied(mut n) = self.shown.entry(key)
-        {
-            *n.get_mut() -= 1;
-            if *n.get() == 0 {
-                n.remove();
+    fn forget(&mut self, index: usize, view: &TitleView) {
+        if let std::collections::hash_map::Entry::Occupied(mut entries) = self.by_pages.entry(Self::pages(view)) {
+            entries.get_mut().remove(&index);
+            if entries.get().is_empty() {
+                entries.remove();
             }
         }
     }
@@ -219,8 +220,17 @@ impl TitleViews {
         self.by_entry.contains_key(index)
     }
 
+    pub fn get(&self, index: &usize) -> Option<&TitleView> {
+        self.by_entry.get(index)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&usize, &TitleView)> {
         self.by_entry.iter()
+    }
+
+    /// The entries by the pages they follow.
+    pub fn by_pages(&self) -> impl Iterator<Item = (&FollowedPages, &std::collections::HashSet<usize>)> {
+        self.by_pages.iter()
     }
 
     pub fn len(&self) -> usize {
@@ -234,7 +244,7 @@ impl TitleViews {
     /// Whether an entry shows the wrap of `range` (a [`wrap_range`]) made over mappings of
     /// signature `sig`.
     pub fn shows(&self, (start, end): (u64, u64), sig: u64) -> bool {
-        self.shown.contains_key(&(start, end, sig))
+        self.by_pages.contains_key(&(Some((start, end)), Some(sig)))
     }
 }
 
