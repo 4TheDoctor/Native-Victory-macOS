@@ -26,6 +26,38 @@ thread_local! {
     pub(crate) static SIGNATURES: Cell<u64> = const { Cell::new(0) };
 }
 
+/// With `VICTORY_TRACE_TITLE_LOCK`: what [`NativeHost::mirror`] spent its time on, as (count,
+/// microseconds) pairs: texture views made (0), samplers made (2), and for buffer views the
+/// resolves (4), the wraps of title pages ([`NativeHost::title_alias`], 6) and the signatures of
+/// the pages under them ([`NativeHost::alias_signature`], 8); then the bytes those signatures
+/// covered (10); for image views, the looks for a depth twin (`depth_twin`, 11) and the entries
+/// mirrored again because a twin was made (13, their time including their own counts above);
+/// and in [`NativeHost::title_alias`], from any caller, the wraps it made: measuring the
+/// footprint before a large one (15), making it (17), and finding a kept wrap to let go (19),
+/// then the heap entries that look went through (21). `glue` logs them.
+pub(super) static MIRROR_MADE: [std::sync::atomic::AtomicU64; 22] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 22];
+
+/// Adds the time from its start to its drop to [`MIRROR_MADE`] at `at` (a pair's count), when the
+/// lock trace is on.
+struct MadeTimer(Option<(usize, std::time::Instant)>);
+
+impl MadeTimer {
+    fn start(at: usize) -> Self {
+        Self(super::textures::lock_traced().then(|| (at, std::time::Instant::now())))
+    }
+}
+
+impl Drop for MadeTimer {
+    fn drop(&mut self) {
+        if let Some((at, since)) = self.0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            MIRROR_MADE[at].fetch_add(1, Relaxed);
+            MIRROR_MADE[at + 1].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+        }
+    }
+}
+
 /// Buffers over ranges of the title's own addresses, by `(start, end)`: the signature of the
 /// mappings they were made over, the pool-table generation last verified against, when they were
 /// last used, and the buffer.
@@ -554,8 +586,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
         #[cfg(not(target_os = "macos"))]
         let footprint = || 0usize;
         let measure = || (footprint(), self.backend.allocated_bytes());
-        let before = (len >= LARGE_BYTES).then(measure);
-        let buf = Rc::new(self.backend.wrap_title_memory(base as *mut u8, (end - base) as usize).ok()?);
+        let before = {
+            let _measure = (len >= LARGE_BYTES).then(|| MadeTimer::start(15));
+            (len >= LARGE_BYTES).then(measure)
+        };
+        let buf = {
+            let _wrap = MadeTimer::start(17);
+            Rc::new(self.backend.wrap_title_memory(base as *mut u8, (end - base) as usize).ok()?)
+        };
         if let Some(before) = before {
             static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
@@ -571,6 +609,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             aliases.len() >= KEPT_SMALL
         };
         if over {
+            let _evict = MadeTimer::start(19);
             // Only a wrap no heap entry shows goes: one that is shown would be made again, and the
             // entry's copy would stay alive beside it.
             let shown: std::collections::HashSet<(u64, u64, u64)> = self
@@ -586,6 +625,10 @@ impl<B: GraphicsBackend> NativeHost<B> {
                         .collect::<Vec<_>>()
                 })
                 .collect();
+            if super::textures::lock_traced() {
+                let entries: usize = self.heaps.borrow().iter().map(|h| h.title_views.borrow().len()).sum();
+                MIRROR_MADE[21].fetch_add(entries as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(&oldest) = aliases
                 .iter()
                 .filter(|&(&(b, e), &(s, _, _, _))| {
@@ -623,6 +666,15 @@ impl<B: GraphicsBackend> NativeHost<B> {
         #[cfg(test)]
         SIGNATURES.with(|n| n.set(n.get() + 1));
         self.memory.signature(base, end - base)
+    }
+
+    /// [`Self::alias_signature`], counted in [`MIRROR_MADE`] (with the bytes it covers).
+    fn timed_signature(&self, addr: u64, len: u64) -> Option<u64> {
+        let _walk = MadeTimer::start(8);
+        if super::textures::lock_traced() {
+            MIRROR_MADE[10].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.alias_signature(addr, len)
     }
 
     /// Mirrors again, once per pool-table change and before the work that reads them, the heap
@@ -1410,15 +1462,22 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 // Read before resolving: a pool mapped by a title thread after a failed resolve
                 // must bump past these, so the entry is retried.
                 let (pool_gen, res_gen) = (self.memory.generation(), self.resources_epoch.get());
-                let alias = || self.title_alias(addr, u64::from(size)).map(|(b, p, sig)| (b, p, Some(sig)));
-                let found = self.resolve(addr, u64::from(size)).map(|(b, p)| (b, p, None));
+                let alias = || {
+                    let _wrap = MadeTimer::start(6);
+                    self.title_alias(addr, u64::from(size)).map(|(b, p, sig)| (b, p, Some(sig)))
+                };
+                let found = {
+                    let _resolve = MadeTimer::start(4);
+                    self.resolve(addr, u64::from(size))
+                };
+                let found = found.map(|(b, p)| (b, p, None));
                 let (buf, ptr) = match found.map_or_else(|e| alias().ok_or(e), Ok) {
                     Ok((buf, ptr, wrapped)) => {
                         // A view one pool run holds is followed as a wrap is: the title maps
                         // other pool pages under the same addresses (memory it frees and takes
                         // again) and writes the same record, so nothing else mirrors it again.
                         // Memory outside the pool table (the host's own) has no signature.
-                        let sig = wrapped.or_else(|| self.alias_signature(addr, u64::from(size)));
+                        let sig = wrapped.or_else(|| self.timed_signature(addr, u64::from(size)));
                         let mut views = heap.title_views.borrow_mut();
                         match sig {
                             Some(sig) => {
@@ -1434,7 +1493,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                         // Tried again once the pages under it change: a gap the title maps
                         // later, say ([`Self::follow_title_pages`]).
                         if addr != 0 && size != 0 {
-                            let sig = self.alias_signature(addr, u64::from(size));
+                            let sig = self.timed_signature(addr, u64::from(size));
                             heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), sig));
                         }
                         let null = self.null_view()?;
@@ -1491,7 +1550,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     return Ok(false);
                 };
                 // A depth-plane view of a depth texture that compute writes shows its twin.
+                let looked = MadeTimer::start(11);
                 let (twin, stale) = self.depth_twin(resource, tex, format, &view, &resources);
+                drop(looked);
                 remirror = stale;
                 let (tex, format) = match &twin {
                     Some((t, f)) => (t, Some(*f)),
@@ -1504,6 +1565,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
                         let mips = super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips);
+                        let made = MadeTimer::start(0);
                         let v = self.backend.create_texture_view(
                             tex,
                             &ViewDesc {
@@ -1515,6 +1577,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                                 }),
                             },
                         )?;
+                        drop(made);
                         self.backend.write_texture(&heap.heap, index, &v, min_lod);
                     }
                     _ => self.backend.write_texture(&heap.heap, index, tex, min_lod),
@@ -1523,7 +1586,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 heap.shows(index, Some(resource));
             }
             Decoded::Sampler { desc, lod_bias } => {
+                let made = MadeTimer::start(2);
                 let s = self.backend.create_sampler(&desc)?;
+                drop(made);
                 self.backend.write_sampler(&heap.heap, index, &s, lod_bias);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
@@ -1534,6 +1599,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         heap.mirrored.borrow_mut().insert(index, record_at(handle));
         for h in remirror {
             if h != handle {
+                let _again = MadeTimer::start(13);
                 let _ = self.mirror(h);
             }
         }
